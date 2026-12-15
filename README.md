@@ -1,9 +1,19 @@
 # DexBell
 
+[简体中文](README.zh-CN.md)
+
 Send tasks to new or existing Codex Desktop threads and get replies in your terminal.
 
 DexBell is an independent third-party project, unaffiliated with OpenAI.
 This private candidate is pending review.
+
+## Install with an agent
+
+Copy this line to your agent. It needs read access while the repository is private.
+
+```text
+Confirm that python3 is version 3.11 or later, then install bin/dexbell from https://github.com/Abreto/dexbell as ~/.local/bin/dexbell (mode 755), ensure ~/.local/bin is on my PATH, and report the result of dexbell --help. Do not send tasks to Codex.
+```
 
 ## Setup
 
@@ -21,6 +31,10 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 bin/dexbell "$HOME/.local/bin/dexbell"
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+The `export` above applies to the current shell. If needed, add it to your
+shell startup file for future sessions.
+You can now replace `./bin/dexbell` with `dexbell` in the examples below.
 
 ## Start with read-only commands
 
