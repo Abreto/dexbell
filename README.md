@@ -5,14 +5,15 @@
 Send tasks to new or existing Codex Desktop threads and get replies in your terminal.
 
 DexBell is an independent third-party project, unaffiliated with OpenAI.
-This private candidate is pending review.
+
+DexBell has been tested only on macOS. Native Windows is not currently supported.
 
 ## Install with an agent
 
-Copy this line to your agent. It needs read access while the repository is private.
+Copy this line to your agent.
 
 ```text
-Confirm that python3 is version 3.11 or later, then install bin/dexbell from https://github.com/Abreto/dexbell as ~/.local/bin/dexbell (mode 755), ensure ~/.local/bin is on my PATH, and report the result of dexbell --help. Do not send tasks to Codex.
+Confirm that the system is running macOS and that python3 is version 3.11 or later, then install bin/dexbell from https://github.com/Abreto/dexbell as ~/.local/bin/dexbell (mode 755), ensure ~/.local/bin is on my PATH, and report the result of dexbell --help. Do not send tasks to Codex.
 ```
 
 ## Setup

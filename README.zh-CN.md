@@ -5,14 +5,15 @@
 在终端给 Codex Desktop 的新线程或已有线程发送任务，并直接查看回复。
 
 DexBell 是独立的第三方项目，与 OpenAI 无关联。
-当前候选版本尚未公开，正在等待审核。
+
+DexBell 目前仅在 macOS 上验证过，暂不支持原生 Windows。
 
 ## 让 Agent 安装
 
-把下面这行复制给 Agent 即可。仓库目前是私有的，Agent 需要有读取权限。
+把下面这行复制给 Agent 即可。
 
 ```text
-请先确认 python3 的版本为 3.11 或更高，再从 https://github.com/Abreto/dexbell 获取 DexBell，将 bin/dexbell 安装到 ~/.local/bin/dexbell（权限 755），确保 ~/.local/bin 在 PATH 中。用 dexbell --help 验证并报告结果，不要向 Codex 发送任务。
+请先确认当前系统是 macOS，且 python3 的版本为 3.11 或更高，再从 https://github.com/Abreto/dexbell 获取 DexBell，将 bin/dexbell 安装到 ~/.local/bin/dexbell（权限 755），确保 ~/.local/bin 在 PATH 中。用 dexbell --help 验证并报告结果，不要向 Codex 发送任务。
 ```
 
 ## 安装与配置
