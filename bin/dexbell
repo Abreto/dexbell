@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+"""Send tasks to new or existing Codex Desktop threads and get replies in your terminal.
+
+DexBell uses the Codex app-server daemon in CODEX_HOME. By default, send
+and new queue a message and wake the app. Use wait to follow the thread
+until it is idle. With --headless, the daemon runs the turn directly and
+--wait follows just that turn. See README.md for setup and examples.
+"""
+import argparse
+import base64
+import datetime
+import json
+import math
+import os
+import re
+import secrets
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import time
+import unicodedata
+import uuid
+
+CLIENT_INFO = {'name': 'dexbell', 'title': 'DexBell', 'version': '0.1.0'}
+DESKTOP_ORIGINATOR = 'Codex Desktop'
+UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+SEED_TEXT = ('DexBell setup. Reply only with "ok" to save the thread settings. '
+             'Do nothing else. The task follows in the next message.')
+SEED_TIMEOUT = 300
+RELEASE_TIMEOUT = 240
+WAIT_TIMEOUT = 3 * 3600
+TURN_CHECK = 60
+TURN_EVENTS = ('task_started', 'task_complete', 'turn_aborted')
+
+
+class DexBellError(Exception):
+    pass
+
+
+class WaitTimeout(DexBellError):
+    pass
+
+
+def codex_home():
+    return os.path.abspath(os.path.expanduser(
+        os.environ.get('CODEX_HOME') or '~/.codex'))
+
+
+def control_socket():
+    return os.path.join(codex_home(), 'app-server-control',
+                        'app-server-control.sock')
+
+
+def note(message):
+    sys.stdout.flush()
+    print(f'dexbell: {message}', file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- transport
+
+class WebSocket:
+    """Just enough RFC 6455 client for the daemon's Unix-socket endpoint."""
+
+    def __init__(self, path, timeout=60):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect(path)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((
+            'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
+            'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
+            f'Sec-WebSocket-Key: {key}\r\n\r\n').encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError('closed during the WebSocket handshake')
+            head += chunk
+        head, rest = head.split(b'\r\n\r\n', 1)
+        self.buf = bytearray(rest)
+        self.parts = []
+        status = head.split(b'\r\n', 1)[0].decode(errors='replace')
+        if ' 101 ' not in status + ' ':
+            raise ConnectionError(f'WebSocket handshake refused: {status}')
+
+    def _frame(self):
+        """Pop one whole frame off the buffer, or return None.
+
+        Nothing is consumed until the frame is complete, so a read that
+        times out halfway leaves the stream intact for the next call.
+        """
+        buf = self.buf
+        if len(buf) < 2:
+            return None
+        b1, n, pos = buf[0], buf[1] & 0x7f, 2
+        if n == 126:
+            if len(buf) < 4:
+                return None
+            n, pos = struct.unpack('!H', buf[2:4])[0], 4
+        elif n == 127:
+            if len(buf) < 10:
+                return None
+            n, pos = struct.unpack('!Q', buf[2:10])[0], 10
+        mask = None
+        if buf[1] & 0x80:
+            if len(buf) < pos + 4:
+                return None
+            mask, pos = bytes(buf[pos:pos + 4]), pos + 4
+        if len(buf) < pos + n:
+            return None
+        data = bytes(buf[pos:pos + n])
+        del buf[:pos + n]
+        if mask:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        return b1, data
+
+    def send(self, data, opcode=1):
+        if isinstance(data, str):
+            data = data.encode()
+        n = len(data)
+        if n < 126:
+            head = struct.pack('!BB', 0x80 | opcode, 0x80 | n)
+        elif n < 1 << 16:
+            head = struct.pack('!BBH', 0x80 | opcode, 0x80 | 126, n)
+        else:
+            head = struct.pack('!BBQ', 0x80 | opcode, 0x80 | 127, n)
+        mask = os.urandom(4)
+        body = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(head + mask + body)
+
+    def recv(self, deadline=None):
+        while True:
+            frame = self._frame()
+            if frame is None:
+                # A short --timeout must also work on a completely quiet socket.
+                previous = self.sock.gettimeout()
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    self.sock.settimeout(min(remaining, previous))
+                try:
+                    chunk = self.sock.recv(65536)
+                finally:
+                    if deadline is not None:
+                        self.sock.settimeout(previous)
+                if not chunk:
+                    raise ConnectionError('the daemon closed the connection')
+                self.buf += chunk
+                continue
+            b1, data = frame
+            opcode = b1 & 0x0f
+            if opcode == 8:
+                raise ConnectionError('the daemon closed the connection')
+            if opcode == 9:
+                self.send(data, opcode=10)
+                continue
+            if opcode == 10:
+                continue
+            self.parts.append(data)
+            if b1 & 0x80:
+                message, self.parts = b''.join(self.parts).decode(), []
+                return message
+
+    def close(self):
+        self.sock.close()
+
+
+class AppServer:
+    """JSON-RPC client for the shared Codex app-server daemon."""
+
+    def __init__(self, path=None):
+        path = path or control_socket()
+        try:
+            self.ws = WebSocket(path)
+        except OSError as e:
+            raise DexBellError(
+                f'cannot reach the Codex app-server daemon at {path} ({e}); '
+                'start it with: codex app-server daemon start') from e
+        self.last_id = 0
+        self.notifications = []
+        self.request('initialize', {'clientInfo': CLIENT_INFO,
+                                    'capabilities': {'experimentalApi': True}})
+        self.ws.send(json.dumps({'method': 'initialized', 'params': {}}))
+
+    def close(self):
+        self.ws.close()
+
+    def _next(self, deadline=None):
+        while True:
+            msg = json.loads(self.ws.recv(deadline))
+            if 'method' in msg and 'id' in msg:
+                # A server-to-client request (approvals and the like). This
+                # client offers none, so decline instead of leaving it hanging.
+                self.ws.send(json.dumps({'id': msg['id'], 'error': {
+                    'code': -32601, 'message': 'DexBell does not handle server requests'}}))
+                continue
+            return msg
+
+    def request(self, method, params=None, *, deadline=None):
+        self.last_id += 1
+        rid = self.last_id
+        self.ws.send(json.dumps({'id': rid, 'method': method,
+                                 'params': params or {}}))
+        while True:
+            msg = self._next(deadline)
+            if msg.get('id') == rid:
+                if 'error' in msg:
+                    err = msg['error']
+                    raise DexBellError(f'{method}: {err.get("message", err)}')
+                return msg.get('result') or {}
+            if 'method' in msg:
+                self.notifications.append(msg)
+
+    def wait_for(self, method, match, timeout):
+        for msg in self.notifications:
+            if msg['method'] == method and match(msg.get('params') or {}):
+                self.notifications.remove(msg)
+                return msg['params']
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                msg = self._next(deadline)
+            except TimeoutError:
+                continue
+            if msg.get('method') == method and match(msg.get('params') or {}):
+                return msg['params']
+        raise WaitTimeout(f'timed out after {timeout:g}s waiting for {method}')
+
+
+# ---------------------------------------------------------------- threads
+
+def iter_threads(server, archived=False):
+    cursor = None
+    while True:
+        page = server.request('thread/list', {
+            'archived': archived, 'cursor': cursor, 'limit': 100,
+            'sortKey': 'updated_at', 'useStateDbOnly': True})
+        yield from page.get('data') or []
+        cursor = page.get('nextCursor')
+        if not cursor:
+            return
+
+
+def loaded_ids(server):
+    ids, cursor = set(), None
+    while True:
+        page = server.request('thread/loaded/list', {'cursor': cursor})
+        ids.update(page.get('data') or [])
+        cursor = page.get('nextCursor')
+        if not cursor:
+            return ids
+
+
+def resolve_thread(server, ref):
+    ref = ref.strip()
+    if not ref:
+        raise DexBellError('the thread reference is empty')
+    if UUID_RE.fullmatch(ref.lower()):
+        return server.request('thread/read', {'threadId': ref.lower()})['thread']
+    threads = list(iter_threads(server))
+    matches = [t for t in threads if t.get('name') == ref]
+    if not matches and re.fullmatch(r'[0-9a-f-]{8,}', ref.lower()):
+        matches = [t for t in threads if t['id'].startswith(ref.lower())]
+    if not matches:
+        matches = [t for t in threads if ref.lower() in (t.get('name') or '').lower()]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise DexBellError(f'no thread matches {ref!r}. Try dexbell list --search TEXT')
+    lines = [f'{ref!r} matches {len(matches)} threads; use an id:']
+    lines += [f'  {row_text(t)}' for t in matches[:10]]
+    raise DexBellError('\n'.join(lines))
+
+
+def worktree_repo(path):
+    """Main checkout of the linked worktree that holds path, if any."""
+    path = os.path.realpath(path)
+    while True:
+        dotgit = os.path.join(path, '.git')
+        if os.path.isdir(dotgit):
+            return None
+        if os.path.isfile(dotgit):
+            try:
+                with open(dotgit, encoding='utf-8') as f:
+                    gitdir = f.read().strip().removeprefix('gitdir:').strip()
+            except OSError:
+                return None
+            gitdir = os.path.normpath(os.path.join(path, gitdir))
+            holder = os.path.dirname(gitdir)
+            if (os.path.basename(holder) == 'worktrees'
+                    and os.path.basename(os.path.dirname(holder)) == '.git'):
+                return os.path.dirname(os.path.dirname(holder))
+            return None
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+# ---------------------------------------------------------------- formatting
+
+def tilde(path):
+    home = os.path.expanduser('~')
+    if path and under(path, home):
+        return '~' + path[len(home):]
+    return path
+
+
+def when(ts, fmt='%m-%d %H:%M'):
+    return datetime.datetime.fromtimestamp(ts).strftime(fmt) if ts else '-'
+
+
+def via(thread):
+    originator = thread.get('originator') or ''
+    return 'desktop' if originator == DESKTOP_ORIGINATOR else originator or '-'
+
+
+def display_width(text):
+    return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+
+
+def row_text(thread):
+    return (f'{thread["id"][:13]}  {when(thread.get("updatedAt"))}  '
+            f'{thread.get("name") or "(untitled)"}  [{tilde(thread.get("cwd") or "")}]')
+
+
+def summary(thread):
+    git = thread.get('gitInfo') or {}
+    return {
+        'id': thread['id'],
+        'name': thread.get('name'),
+        'cwd': thread.get('cwd'),
+        'updatedAt': thread.get('updatedAt'),
+        'via': via(thread),
+        'branch': git.get('branch'),
+        'projectId': thread.get('projectId'),
+    }
+
+
+def text_of(item):
+    if item.get('type') == 'userMessage':
+        parts = []
+        for part in item.get('content') or []:
+            if part.get('type') == 'text':
+                parts.append(part.get('text') or '')
+            else:
+                parts.append(f'[{part.get("type")}]')
+        return '\n'.join(parts).strip()
+    return (item.get('text') or '').strip()
+
+
+def clip(text, limit):
+    return text if len(text) <= limit else text[:limit].rstrip() + ' …'
+
+
+def turn_lines(turn, full):
+    lines = []
+    for item in turn.get('items') or []:
+        kind = item.get('type')
+        if kind == 'userMessage':
+            text = text_of(item)
+            lines.append('» ' + (text if full else clip(text, 600)))
+        elif kind == 'agentMessage':
+            lines.append('« ' + text_of(item))
+        elif not full:
+            continue
+        elif kind == 'commandExecution':
+            lines.append(f'$ {item.get("command")}  (exit {item.get("exitCode")})')
+        elif kind == 'fileChange':
+            for change in item.get('changes') or []:
+                lines.append(f'~ {change.get("path")}')
+        elif kind == 'mcpToolCall':
+            lines.append(f'· {item.get("server")}.{item.get("tool")}')
+        elif kind == 'webSearch':
+            lines.append(f'· search: {item.get("query")}')
+    return lines
+
+
+# ---------------------------------------------------------------- actions
+
+def open_link(url):
+    try:
+        command = shlex.split(os.environ.get('DEXBELL_OPEN') or 'open')
+    except ValueError as e:
+        raise DexBellError(f'invalid DEXBELL_OPEN: {e}') from e
+    if not command:
+        raise DexBellError('DEXBELL_OPEN is empty')
+    command.append(url)
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        reason = (result.stderr or result.stdout).strip() or f'exit {result.returncode}'
+        raise DexBellError(f'{shlex.join(command)} failed: {reason}')
+
+
+def wake_queued(thread_id, queued_id):
+    """A failed wake must never obscure a successful queue submission."""
+    try:
+        open_link(f'codex://threads/wake/{thread_id}')
+    except (DexBellError, OSError, UnicodeError) as e:
+        note(f'message already queued for thread {thread_id} (queue ID {queued_id}), '
+             f'but wake failed ({e}). Do not resend. Run dexbell open {thread_id}')
+        return False
+    return True
+
+
+def read_message(args):
+    if (args.message is None) == (args.message_file is None):
+        raise DexBellError('give exactly one of --message or --message-file')
+    if args.message is not None:
+        text = args.message
+    elif args.message_file == '-':
+        text = sys.stdin.read()
+    else:
+        with open(os.path.expanduser(args.message_file), encoding='utf-8') as f:
+            text = f.read()
+    if not text.strip():
+        raise DexBellError('the message is empty')
+    return text
+
+
+def queue_message(server, thread_id, text):
+    result = server.request('thread/queue/add', {
+        'threadId': thread_id, 'clientUserMessageId': str(uuid.uuid4()),
+        'input': [{'type': 'text', 'text': text}]})
+    return result['queuedSubmission']['id']
+
+
+def git(cwd, *args):
+    result = subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise DexBellError(f'git {" ".join(args)} failed in {tilde(cwd)}: '
+                           f'{(result.stderr or result.stdout).strip()}')
+    return result.stdout.strip()
+
+
+def add_worktree(cwd, base, branch):
+    top = git(cwd, 'rev-parse', '--show-toplevel')
+    repo = worktree_repo(top) or top
+    commit = git(top, 'rev-parse', '--verify', f'{base}^{{commit}}')
+    root = os.path.join(codex_home(), 'worktrees')
+    while True:
+        holder = os.path.join(root, secrets.token_hex(2))
+        if not os.path.exists(holder):
+            break
+    path = os.path.join(holder, os.path.basename(repo))
+    mode = ['-b', branch] if branch else ['--detach']
+    git(top, 'worktree', 'add', *mode, path, commit)
+    return {
+        'path': path,
+        'cwd': os.path.normpath(os.path.join(path, os.path.relpath(cwd, top))),
+        'repo': repo,
+        'base': base,
+        'commit': commit,
+        'branch': branch,
+        'gitdir': git(path, 'rev-parse', '--absolute-git-dir'),
+    }
+
+
+def remove_worktree(worktree):
+    subprocess.run(['git', '-C', worktree['repo'], 'worktree', 'remove', '--force',
+                    worktree['path']], capture_output=True)
+    if worktree['branch']:
+        subprocess.run(['git', '-C', worktree['repo'], 'branch', '-D',
+                        worktree['branch']], capture_output=True)
+    try:
+        os.rmdir(os.path.dirname(worktree['path']))
+    except OSError:
+        pass
+
+
+def project_for(server, path):
+    """The app-server project whose root holds path, deepest root first."""
+    best, best_root = None, ''
+    cursor = None
+    while True:
+        page = server.request('project/list', {'cursor': cursor, 'limit': 100})
+        for project in page.get('data') or []:
+            for root in project.get('roots') or []:
+                root = root.get('path') if isinstance(root, dict) else root
+                if root and under(path, root) and len(root) > len(best_root):
+                    best, best_root = project, root
+        cursor = page.get('nextCursor')
+        if not cursor:
+            return best
+
+
+def config_effort():
+    try:
+        import tomllib
+        with open(os.path.join(codex_home(), 'config.toml'), 'rb') as f:
+            effort = tomllib.load(f).get('model_reasoning_effort')
+    except (ImportError, OSError, ValueError):
+        return None
+    return effort if isinstance(effort, str) and effort else None
+
+
+def start_turn(server, thread_id, text, **overrides):
+    """Start a turn on the daemon; unset overrides keep the thread's settings.
+
+    No approval policy or reviewer is passed, so the turn keeps the
+    thread's, which come from config.toml.
+    """
+    params = {'threadId': thread_id, 'input': [{'type': 'text', 'text': text}]}
+    params.update((k, v) for k, v in overrides.items() if v)
+    return server.request('turn/start', params)['turn']['id']
+
+
+def seed_turn(server, thread_id, permissions, effort, model):
+    turn_id = start_turn(server, thread_id, SEED_TEXT, permissions=permissions,
+                         effort=effort, model=model)
+    done = server.wait_for(
+        'turn/completed', lambda p: (p.get('turn') or {}).get('id') == turn_id,
+        SEED_TIMEOUT)
+    status = done['turn'].get('status')
+    if status != 'completed':
+        raise DexBellError(f'the seed turn ended as {status}: {done["turn"].get("error")}')
+
+
+def poll_seconds():
+    try:
+        interval = float(os.environ.get('DEXBELL_POLL_SECONDS') or 3)
+    except ValueError:
+        interval = -1
+    if not math.isfinite(interval) or interval < 0:
+        raise DexBellError('DEXBELL_POLL_SECONDS must be a finite non-negative number')
+    return interval
+
+
+def wait_released(server, thread_id, interval):
+    deadline = time.monotonic() + RELEASE_TIMEOUT
+    while thread_id in loaded_ids(server):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DexBellError(
+                f'the daemon still holds thread {thread_id} after '
+                f'{RELEASE_TIMEOUT}s, so nothing was queued; retry with: '
+                f'dexbell send {thread_id} --message-file FILE')
+        time.sleep(min(interval, remaining))
+
+
+def queued_count(thread_id):
+    server = AppServer()
+    try:
+        return len(server.request('thread/queue/list',
+                                  {'threadId': thread_id}).get('data') or [])
+    finally:
+        server.close()
+
+
+class Rollout:
+    """Follows the turns a thread records in its rollout file.
+
+    Only top-level turns count; a sub-agent's turn has a ``turn_id`` other
+    than its ``root_turn_id``.
+    """
+
+    def __init__(self, path):
+        self.file = open(path, 'rb')
+        self.partial = b''
+        self.running = set()
+        self.last_end = None
+
+    def read(self):
+        """Take in what was appended since the last call; return how many turns ended."""
+        lines = (self.partial + self.file.read()).split(b'\n')
+        self.partial = lines.pop()
+        ended = 0
+        for line in lines:
+            if not any(f'"{kind}"'.encode() in line for kind in TURN_EVENTS):
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            event = record.get('payload') or {}
+            turn = event.get('turn_id')
+            if (record.get('type') != 'event_msg' or event.get('type') not in TURN_EVENTS
+                    or turn != event.get('root_turn_id', turn)):
+                continue
+            if event['type'] == 'task_started':
+                self.running.add(turn)
+            else:
+                self.running.discard(turn)
+                self.last_end = event
+                ended += 1
+        return ended
+
+
+def took(ms):
+    s = round((ms or 0) / 1000)
+    return f'{s // 3600}h{s // 60 % 60:02d}m' if s >= 3600 else f'{s // 60}m{s % 60:02d}s'
+
+
+# ---------------------------------------------------------------- headless
+
+def take_thread(server, thread):
+    """Load the thread on the daemon for a headless turn and subscribe to it.
+
+    Only one Codex process at a time may write a thread: each holds a lock
+    in ``$CODEX_HOME/thread-writer-locks`` while it has the thread loaded,
+    and the app keeps that lock once it has run a turn there. thread/resume
+    fails while another process holds it, so the thread can't fork.
+    """
+    tid, name = thread['id'], thread.get('name') or '(untitled)'
+    if (thread.get('status') or {}).get('type') == 'active':
+        raise DexBellError(f'a turn is still running on {name}. Run dexbell wait {tid}')
+    if server.request('thread/queue/list', {'threadId': tid}).get('data'):
+        raise DexBellError(f'{name} has messages queued for the app. '
+                           f'Check them with dexbell show {tid} before sending more')
+    # The daemon drops an idle thread about a minute after its last client
+    # leaves, and turn/start can't find it then. Resuming loads it again, or
+    # joins it if loaded.
+    try:
+        server.request('thread/resume', {'threadId': tid, 'excludeTurns': True})
+    except DexBellError as e:
+        if 'active writer' not in str(e):
+            raise
+        raise DexBellError(
+            f'{name} is loaded in another Codex process, probably the app, which '
+            'holds its writer lock; send without --headless to run the message '
+            'there') from e
+
+
+def final_reply(turn):
+    replies = [i for i in turn.get('items') or [] if i.get('type') == 'agentMessage']
+    final = [i for i in replies if i.get('phase') == 'final_answer'] or replies
+    return text_of(final[-1]) if final else None
+
+
+def find_turn(server, thread_id, turn_id, deadline):
+    turns = server.request('thread/turns/list', {
+        'threadId': thread_id, 'limit': 5}, deadline=deadline).get('data') or []
+    return next((t for t in turns if t.get('id') == turn_id), None)
+
+
+def wait_turn(server, thread_id, turn_id, timeout):
+    """Block until the turn ends and return it; None after timeout (0: no limit).
+
+    The connection stays subscribed to the thread, so an approval request
+    that reaches this client is declined instead of left pending. Every
+    TURN_CHECK seconds it also asks for the turn, in case a notification
+    went missing.
+    """
+    deadline = time.monotonic() + timeout if timeout > 0 else None
+    # Leave time for a status check even when the timeout is shorter than TURN_CHECK.
+    interval = min(TURN_CHECK, timeout / 2) if deadline is not None else TURN_CHECK
+    while True:
+        step = interval if deadline is None else min(interval, deadline - time.monotonic())
+        if step <= 0:
+            return None
+        try:
+            return server.wait_for(
+                'turn/completed', lambda p: (p.get('turn') or {}).get('id') == turn_id,
+                step)['turn']
+        except WaitTimeout:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+        try:
+            turn = find_turn(server, thread_id, turn_id, deadline)
+        except TimeoutError:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            raise
+        if turn and turn.get('status') != 'inProgress':
+            return turn
+
+
+def follow_turn(server, args, thread_id, turn_id, result):
+    """Finish new/send --headless: with --wait, report how the turn ended."""
+    turn = None
+    if args.wait:
+        try:
+            turn = wait_turn(server, thread_id, turn_id, args.timeout)
+        except (OSError, DexBellError) as e:
+            raise DexBellError(f'{e}. The turn may still be running. '
+                               f'Check with dexbell wait {thread_id}') from e
+        result['turn'] = turn and {
+            'id': turn_id, 'status': turn.get('status'),
+            'startedAt': turn.get('startedAt'), 'completedAt': turn.get('completedAt'),
+            'durationMs': turn.get('durationMs'), 'error': turn.get('error'),
+            'lastAgentMessage': final_reply(turn)}
+    if args.json:
+        json.dump(result, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    elif not args.wait:
+        note(f'the turn runs on without DexBell; follow it with: dexbell wait {thread_id}')
+    elif turn is None:
+        print(f'  still running after {args.timeout:g}s; follow it with: '
+              f'dexbell wait {thread_id}')
+    else:
+        print(f'  ended    {turn.get("status")} at {when(turn.get("completedAt"))} '
+              f'after {took(turn.get("durationMs"))}')
+        error = turn.get('error')
+        if error:
+            message = error.get('message') if isinstance(error, dict) else None
+            print(f'  error    {message or error}')
+        reply = final_reply(turn)
+        if reply:
+            print('\n« ' + reply)
+    return 2 if args.wait and turn is None else 0
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_list(args):
+    server = AppServer()
+    root = os.path.realpath(os.path.expanduser(args.cwd)) if args.cwd else None
+    rows = []
+    for thread in iter_threads(server, archived=args.archived):
+        cwd = thread.get('cwd') or ''
+        if root and not (under(cwd, root) or worktree_repo(cwd) == root):
+            continue
+        if args.search and args.search.lower() not in (thread.get('name') or '').lower():
+            continue
+        rows.append(thread)
+        if len(rows) >= args.limit:
+            break
+    if args.json:
+        json.dump([summary(t) for t in rows], sys.stdout, ensure_ascii=False, indent=1)
+        print()
+        return 0
+    if not rows:
+        print('no threads')
+        return 0
+    table = [('ID', 'UPDATED', 'VIA', 'CWD', 'NAME')]
+    for t in rows:
+        table.append((t['id'][:13], when(t.get('updatedAt')), via(t),
+                      tilde(t.get('cwd') or ''), t.get('name') or '(untitled)'))
+    widths = [max(display_width(r[i]) for r in table) for i in range(4)]
+    for r in table:
+        cells = [c + ' ' * (w - display_width(c)) for c, w in zip(r, widths)]
+        print('  '.join(cells + [r[4]]))
+    return 0
+
+
+def cmd_show(args):
+    server = AppServer()
+    thread = resolve_thread(server, args.thread)
+    thread = server.request('thread/read', {'threadId': thread['id']})['thread']
+    queued = server.request('thread/queue/list', {'threadId': thread['id']}).get('data') or []
+    turns = server.request('thread/turns/list', {
+        'threadId': thread['id'], 'limit': args.turns,
+        'itemsView': 'full' if args.full else 'summary'}).get('data') or []
+    turns.reverse()
+    if args.json:
+        json.dump({'thread': summary(thread), 'queued': len(queued), 'turns': [{
+            'id': t.get('id'), 'status': t.get('status'),
+            'startedAt': t.get('startedAt'), 'completedAt': t.get('completedAt'),
+            'items': [{'type': i.get('type'), 'text': text_of(i)}
+                      for i in t.get('items') or []
+                      if i.get('type') in ('userMessage', 'agentMessage')],
+        } for t in turns]}, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+        return 0
+    git = thread.get('gitInfo') or {}
+    print(thread.get('name') or '(untitled)')
+    print(f'  id       {thread["id"]}')
+    cwd = thread.get('cwd') or ''
+    repo = worktree_repo(cwd)
+    print(f'  cwd      {tilde(cwd)}' + (f'  (worktree of {tilde(repo)})' if repo else ''))
+    print(f'  updated  {when(thread.get("updatedAt"), "%Y-%m-%d %H:%M")}   '
+          f'via {via(thread)}   branch {git.get("branch") or "-"}')
+    if queued:
+        print(f'  queued   {len(queued)} message(s) waiting to run')
+    for n, turn in enumerate(turns, 1):
+        print(f'\n[turn {n}/{len(turns)} · {turn.get("status")} · '
+              f'{when(turn.get("startedAt"))}]')
+        for line in turn_lines(turn, args.full):
+            print(line)
+    return 0
+
+
+def check_modes(args):
+    if args.wait and not args.headless:
+        raise DexBellError('--wait needs --headless. After a handoff to the app, '
+                           'run dexbell wait THREAD')
+    if args.headless and (args.no_wake or getattr(args, 'no_seed', False)):
+        raise DexBellError('--no-wake and --no-seed do not apply to --headless')
+    if args.timeout is not None and not args.wait:
+        raise DexBellError('--timeout needs --headless --wait')
+    if args.timeout is None:
+        args.timeout = WAIT_TIMEOUT
+
+
+def send_headless(args, text):
+    server = AppServer()
+    thread = resolve_thread(server, args.thread)
+    thread = server.request('thread/read', {'threadId': thread['id']})['thread']
+    take_thread(server, thread)
+    turn_id = start_turn(server, thread['id'], text)
+    if not args.json:
+        print(f'started a turn on {thread.get("name") or "(untitled)"} '
+              f'({thread["id"]}) on the daemon')
+        print(f'  turn     {turn_id}')
+    return follow_turn(server, args, thread['id'], turn_id, {
+        'thread': summary(thread), 'headless': True, 'turnId': turn_id})
+
+
+def cmd_send(args):
+    check_modes(args)
+    text = read_message(args)
+    if args.headless:
+        return send_headless(args, text)
+    server = AppServer()
+    thread = resolve_thread(server, args.thread)
+    held = thread['id'] in loaded_ids(server)
+    queued_id = queue_message(server, thread['id'], text)
+    should_wake = not held and not args.no_wake
+    woke = should_wake and wake_queued(thread['id'], queued_id)
+    if args.json:
+        json.dump({'thread': summary(thread), 'queuedId': queued_id, 'woke': woke},
+                  sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    else:
+        print(f'queued for {thread.get("name") or "(untitled)"} ({thread["id"]})')
+    if held:
+        note('a client on the daemon has this thread open, so the message runs '
+             'there; the app was not woken')
+    elif args.no_wake:
+        note('not woken: the message waits until the thread is opened in the app')
+    return 1 if should_wake and not woke else 0
+
+
+def cmd_wait(args):
+    server = AppServer()
+    thread = resolve_thread(server, args.thread)
+    thread = server.request('thread/read', {'threadId': thread['id']})['thread']
+    server.close()
+    if not thread.get('path'):
+        raise DexBellError(f'thread {thread["id"]} has no rollout file to follow')
+    rollout = Rollout(thread['path'])
+    rollout.read()
+    # A headless turn may be under way on the daemon before the rollout
+    # file shows it started.
+    busy = (bool(rollout.running) or (thread.get('status') or {}).get('type') == 'active'
+            or queued_count(thread['id']) > 0)
+    interval = poll_seconds()
+    deadline = time.monotonic() + args.timeout if args.timeout > 0 else None
+    ended = idle = 0
+    while True:
+        # Idle twice in a row: the app takes the next queued message off the
+        # queue a moment before it records that the turn started.
+        if not rollout.running and (ended or not busy) and not queued_count(thread['id']):
+            idle += 1
+            if idle == 2:
+                break
+        else:
+            idle = 0
+        delay = interval
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            delay = min(interval, remaining)
+        time.sleep(delay)
+        ended += rollout.read()
+    end = rollout.last_end or {}
+    status = None
+    if end:
+        status = ('completed' if end['type'] == 'task_complete'
+                  else end.get('reason') or 'aborted')
+    name = thread.get('name') or '(untitled)'
+    if args.json:
+        json.dump({'thread': summary(thread), 'idle': idle == 2, 'ended': ended,
+                   'lastTurn': end and {
+                       'id': end.get('turn_id'), 'status': status,
+                       'startedAt': end.get('started_at'),
+                       'completedAt': end.get('completed_at'),
+                       'durationMs': end.get('duration_ms'),
+                       'lastAgentMessage': end.get('last_agent_message')}},
+                  sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    elif idle < 2:
+        print(f'{name} ({thread["id"]}) is still busy after {args.timeout:g}s')
+    else:
+        print(f'{name} ({thread["id"]}) is idle')
+        if end:
+            print(f'  last turn {status} at {when(end.get("completed_at"))} '
+                  f'after {took(end.get("duration_ms"))}')
+            if end.get('last_agent_message'):
+                print('\n« ' + end['last_agent_message'].strip())
+    if idle == 2 and not busy:
+        note('nothing was running or queued when wait began')
+    return 0 if idle == 2 else 2
+
+
+def cmd_new(args):
+    check_modes(args)
+    if not args.name.strip():
+        raise DexBellError('the thread name is empty')
+    text = read_message(args)
+    cwd = os.path.realpath(os.path.expanduser(args.cwd))
+    if not os.path.isdir(cwd):
+        raise DexBellError(f'not a directory: {args.cwd}')
+    if not args.worktree and (args.base or args.branch):
+        raise DexBellError('--base and --branch need --worktree')
+    if not args.headless:
+        interval = poll_seconds()
+    permissions = ':read-only' if args.read_only else ':workspace'
+    server = AppServer()
+    worktree = None
+    if args.worktree:
+        worktree = add_worktree(cwd, args.base or 'HEAD', args.branch)
+        note(f'added worktree {tilde(worktree["path"])} at {worktree["commit"][:7]}')
+    try:
+        project = project_for(server, worktree['repo'] if worktree else cwd)
+        params = {'cwd': worktree['cwd'] if worktree else cwd,
+                  'permissions': permissions}
+        if project:
+            params['projectId'] = project['id']
+        if args.model:
+            params['model'] = args.model
+        thread = server.request('thread/start', params)['thread']
+    except BaseException:
+        if worktree:
+            remove_worktree(worktree)
+        raise
+    thread_id = thread['id']
+    note(f'started thread {thread_id}')
+    if worktree:
+        with open(os.path.join(worktree['gitdir'], 'codex-thread.json'), 'w',
+                  encoding='utf-8') as f:
+            json.dump({'version': 1, 'ownerThreadId': thread_id}, f, indent=2)
+            f.write('\n')
+    server.request('thread/name/set', {'threadId': thread_id, 'name': args.name})
+    effort = args.effort or config_effort()
+    queued_id = turn_id = None
+    if args.headless:
+        turn_id = start_turn(server, thread_id, text, permissions=permissions,
+                             effort=effort, model=args.model)
+        note(f'turn started on the daemon ({permissions}, effort {effort or "default"})')
+    else:
+        if not args.no_seed:
+            seed_turn(server, thread_id, permissions, effort, args.model)
+            note(f'seed turn done ({permissions}, effort {effort or "default"})')
+        server.request('thread/unsubscribe', {'threadId': thread_id})
+        note('waiting for the daemon to unload the thread (about a minute)')
+        wait_released(server, thread_id, interval)
+        queued_id = queue_message(server, thread_id, text)
+    should_wake = not args.headless and not args.no_wake
+    woke = should_wake and wake_queued(thread_id, queued_id)
+    result = {
+        'id': thread_id,
+        'name': args.name,
+        'cwd': params['cwd'],
+        'projectId': project['id'] if project else None,
+        'worktree': None if not worktree else {
+            k: worktree[k] for k in ('path', 'repo', 'base', 'commit', 'branch')},
+        'queuedId': queued_id,
+        'woke': woke,
+        'headless': args.headless,
+        'turnId': turn_id,
+    }
+    if not args.json:
+        print(f'started {args.name} ({thread_id})')
+        print(f'  cwd      {tilde(params["cwd"])}')
+        if worktree:
+            print(f'  worktree of {tilde(worktree["repo"])} at {worktree["commit"][:7]}, '
+                  + (f'branch {worktree["branch"]}' if worktree['branch'] else 'detached'))
+        print(f'  project  {project["name"] if project else "-"}')
+        if args.headless:
+            print(f'  turn     {turn_id} on the daemon (headless)')
+        else:
+            print('  message  queued; ' + ('woke the app' if woke
+                                           else 'runs when the thread is opened in the app'))
+    if not project and not args.headless and (woke or args.no_wake):
+        note('no app project covers this directory, so the sidebar may not list '
+             f'the thread; open it with: dexbell open {thread_id}')
+    if args.headless:
+        return follow_turn(server, args, thread_id, turn_id, result)
+    if args.json:
+        json.dump(result, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    return 1 if should_wake and not woke else 0
+
+
+def cmd_open(args):
+    server = AppServer()
+    thread = resolve_thread(server, args.thread)
+    open_link(f'codex://threads/{thread["id"]}')
+    print(f'opened {thread.get("name") or "(untitled)"} ({thread["id"]})')
+    return 0
+
+
+def positive_count(value):
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError('expected a positive integer')
+    return count
+
+
+def timeout_seconds(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError('expected a finite non-negative timeout')
+    return seconds
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    p = sub.add_parser('list', help='list threads, most recently updated first')
+    p.add_argument('--cwd', help='only threads in DIR, below it, or in worktrees of it')
+    p.add_argument('--search', help='only threads whose name contains TEXT')
+    p.add_argument('--limit', type=positive_count, default=20)
+    p.add_argument('--archived', action='store_true', help='list archived threads')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser('show', help="print a thread's latest turns")
+    p.add_argument('thread')
+    p.add_argument('--turns', type=positive_count, default=3)
+    p.add_argument('--full', action='store_true',
+                   help='untruncated, with commands, file changes and tool calls')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_show)
+
+    def message_options(p):
+        p.add_argument('--message', help='message text')
+        p.add_argument('--message-file', help='read the message from a file, - for stdin')
+        p.add_argument('--no-wake', action='store_true',
+                       help='queue only; do not wake the app')
+        p.add_argument('--headless', action='store_true',
+                       help='run the message as a turn on the daemon, not in the app '
+                            '(no built-in browser or computer use)')
+        p.add_argument('--wait', action='store_true',
+                       help='with --headless: stay until the turn ends, then print how '
+                            'it ended and the final reply')
+        p.add_argument('--timeout', type=timeout_seconds,
+                       help=f'with --wait: give up after SECONDS (default {WAIT_TIMEOUT}, '
+                            '0 waits forever)')
+        p.add_argument('--json', action='store_true')
+
+    p = sub.add_parser('send', help='queue a message on a thread and wake the app, '
+                                    'or run it on the daemon with --headless')
+    p.add_argument('thread')
+    message_options(p)
+    p.set_defaults(func=cmd_send)
+
+    p = sub.add_parser('wait', help='wait until a thread is idle and print its final reply')
+    p.add_argument('thread')
+    p.add_argument('--timeout', type=timeout_seconds, default=WAIT_TIMEOUT,
+                   help='give up after SECONDS (default %(default)d, 0 waits forever)')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser('new', help='start a named thread that the app runs, '
+                                   'or the daemon with --headless')
+    p.add_argument('--cwd', required=True, help='project directory for the thread')
+    p.add_argument('--name', required=True, help='thread name shown in the app')
+    p.add_argument('--worktree', action='store_true',
+                   help='work in a new worktree, as the app does')
+    p.add_argument('--base', help='with --worktree: commit to start from (default HEAD)')
+    p.add_argument('--branch', help='with --worktree: create this branch instead of detaching')
+    p.add_argument('--model', help='model for the thread (default from config)')
+    p.add_argument('--effort', help='reasoning effort (default from config.toml)')
+    p.add_argument('--read-only', action='store_true',
+                   help='use the :read-only permissions profile instead of :workspace')
+    p.add_argument('--no-seed', action='store_true',
+                   help='skip the seed turn; the first message gets default settings')
+    message_options(p)
+    p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser('open', help='show a thread in the app')
+    p.add_argument('thread')
+    p.set_defaults(func=cmd_open)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (DexBellError, OSError, UnicodeError) as e:
+        print(f'dexbell: {e}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())
